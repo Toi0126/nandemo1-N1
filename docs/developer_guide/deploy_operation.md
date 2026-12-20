@@ -48,7 +48,7 @@ Amplify Console のビルド手順では、少なくとも以下が実行され�
 
 ## 生成されるAWSリソース（概略）
 - AppSync(GraphQL API)
-- DynamoDB（データストア。Candidate.totalScore を集計済みとして保持）
+- DynamoDB（採点・参加登録の保存先。画面では登録済み参加者の採点から合計を計算する）
 - Cognito（ゲストアクセス用のIdentity Pool 等）
 - Amplify Hosting（静的配信）
 
