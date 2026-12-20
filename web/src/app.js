@@ -2,19 +2,6 @@ import { Amplify } from 'aws-amplify';
 import { generateClient } from 'aws-amplify/api';
 import { fetchAuthSession } from 'aws-amplify/auth';
 
-const UPsertVoteMutation = /* GraphQL */ `
-  mutation UpsertVote($eventId: ID!, $candidateId: ID!, $score: Int!) {
-    upsertVote(eventId: $eventId, candidateId: $candidateId, score: $score) {
-      id
-      eventId
-      name
-      totalScore
-      createdAt
-      updatedAt
-    }
-  }
-`;
-
 const OnCandidateUpdatedSubscription = /* GraphQL */ `
   subscription OnCandidateUpdated($eventId: ID!) {
     onCandidateUpdated(eventId: $eventId) {
@@ -99,24 +86,7 @@ function renderEventLink(root, eventId) {
   root.appendChild(a);
 }
 
-function renderParticipantLink(containerId, eventId, participantName) {
-  const root = $(containerId);
-  if (!root) return;
-
-  const url = buildParticipantLink(eventId, participantName, state.voterId);
-  root.innerHTML = '';
-
-  const line1 = document.createElement('div');
-  line1.textContent = 'このリンクをブックマーク/共有すると、次回は名前入力なしで採点できます。';
-  root.appendChild(line1);
-
-  const a = document.createElement('a');
-  a.href = url;
-  a.textContent = url;
-  root.appendChild(a);
-}
-
-function renderJoinLinks(containerId, eventId, participantName) {
+function renderJoinLinks(containerId, { eventId, displayName, voterId }) {
   const root = $(containerId);
   if (!root) return;
   root.innerHTML = '';
@@ -127,9 +97,9 @@ function renderJoinLinks(containerId, eventId, participantName) {
   spacer.style.height = '10px';
   root.appendChild(spacer);
 
-  const url = buildParticipantLink(eventId, participantName, state.voterId);
+  const url = buildParticipantLink(eventId, displayName, voterId);
   const line1 = document.createElement('div');
-  line1.textContent = 'このリンクをブックマーク/共有すると、次回は名前入力なしで採点できます。';
+  line1.textContent = 'この専用リンクをブックマークすると、次回も同じ名前で採点を続けられます。';
   root.appendChild(line1);
 
   const a = document.createElement('a');
@@ -155,17 +125,15 @@ function renderCreateLinks(containerId, eventId) {
 }
 
 const urlEventId = getEventIdFromUrl();
-const isParticipantLinkMode = Boolean(urlEventId);
-
 const state = {
   eventId: urlEventId || localStorage.getItem('eventId') || '',
-  participantName: localStorage.getItem('participantName') || '',
-  voterId: localStorage.getItem('voterId') || '',
-  identityId: localStorage.getItem('identityId') || '',
+  participant: null,
   event: null,
   candidates: [],
+  scoresLoaded: false,
+  savingScores: false,
+  resultsRequest: 0,
   subs: [],
-  joined: false,
 };
 
 function setText(id, text) {
@@ -203,34 +171,24 @@ function toErrorMessage(e) {
 }
 
 function setParticipantModeUI() {
-  const createSection = $('create-section');
-  const joinSection = $('join-section');
-
-  if (createSection) createSection.hidden = isParticipantLinkMode;
-  // In participant link mode (?eventId=...), show the join section so users can add participants.
-  if (joinSection) joinSection.hidden = false;
-
-  const joinEventId = $('join-event-id');
-  const joinEventIdLabel = joinEventId?.closest('label');
-  if (joinEventIdLabel) joinEventIdLabel.hidden = isParticipantLinkMode;
-
-  const joinTitle = joinSection?.querySelector('h2');
-  if (joinTitle) {
-    joinTitle.textContent = isParticipantLinkMode ? '2) 参加（ニックネーム）' : '2) 参加（ニックネーム）';
-  }
+  const hasEventInUrl = Boolean(getEventIdFromUrl());
+  $('create-section').hidden = hasEventInUrl;
+  $('join-event-id').closest('label').hidden = hasEventInUrl;
 }
 
-function setScoreUiEnabled(enabled) {
-  const joinBlock = $('participant-join-block');
-  const scoreForm = $('score-form');
-  const saveBtn = $('btn-save-scores');
+function rememberParticipant(participant) {
+  const { eventId, displayName, voterId } = participant;
+  const url = buildParticipantLink(eventId, displayName, voterId);
+  window.history.replaceState(window.history.state, '', url);
 
-  // Scoring must always be available.
-  if (scoreForm) scoreForm.hidden = false;
-  if (saveBtn) saveBtn.hidden = false;
+  state.eventId = eventId;
+  state.participant = participant;
+  localStorage.setItem('eventId', eventId);
+  localStorage.setItem('participantName', displayName);
+  localStorage.setItem('voterId', voterId);
 
-  // Joining is handled by the standalone join section.
-  if (joinBlock) joinBlock.hidden = true;
+  setParticipantModeUI();
+  renderJoinLinks('join-result', participant);
 }
 
 function parseLines(text) {
@@ -296,8 +254,6 @@ async function ensureAmplifyConfigured() {
 async function ensureIdentity() {
   const session = await fetchAuthSession();
   if (!session.identityId) throw new Error('identityId not available (guest access disabled?)');
-  state.identityId = session.identityId;
-  localStorage.setItem('identityId', state.identityId);
 }
 
 let client;
@@ -324,128 +280,108 @@ async function createEvent(title, entryNames) {
   return { eventId: event.id, candidates };
 }
 
-async function joinEvent(eventId, displayName) {
-  const normalizedEventId = String(eventId ?? '').trim();
-  const normalizedName = normalizeDisplayName(displayName);
+async function listAll(query, args) {
+  const rows = [];
+  let nextToken;
+  do {
+    const page = await query({ ...args, nextToken });
+    if (page.errors?.length) throw new Error(firstErrorMessage(page.errors));
+    rows.push(...(page.data ?? []));
+    nextToken = page.nextToken;
+  } while (nextToken);
+  return rows;
+}
 
-  if (!normalizedEventId) throw new Error('イベントIDを入力してください');
-  if (!normalizedName) throw new Error('名前を入力してください');
-
-  const voterId = String(state.voterId || '').trim() || generateVoterId();
-  state.voterId = voterId;
-  localStorage.setItem('voterId', state.voterId);
-
-  // Idempotent join by (eventId, voterId) without relying on a generated queryField.
-  // Fetch participants by event and filter by voterId client-side.
-  const allParticipants = [];
-  {
-    let nextToken = undefined;
-    do {
-      const { data: participants, errors: partErrors, nextToken: nt } = await client.models.Participant.listParticipantsByEvent({
-        eventId: normalizedEventId,
-        nextToken,
-      });
-      if (partErrors?.length) throw new Error(firstErrorMessage(partErrors));
-      allParticipants.push(...(participants ?? []));
-      nextToken = nt;
-    } while (nextToken);
-  }
-
-  const mineCandidates = allParticipants.filter((p) => String(p.voterId) === voterId);
-  const mine = mineCandidates.reduce((best, cur) => {
-    if (!best) return cur;
-    const bestUpdated = best.updatedAt ? Date.parse(best.updatedAt) : NaN;
-    const curUpdated = cur.updatedAt ? Date.parse(cur.updatedAt) : NaN;
-    if (Number.isFinite(curUpdated) && (!Number.isFinite(bestUpdated) || curUpdated >= bestUpdated)) return cur;
-    return best;
-  }, null);
-
-  const existsSameNameOtherVoter = allParticipants.some(
-    (p) => normalizeDisplayName(p.displayName) === normalizedName && String(p.voterId) !== voterId,
-  );
-
-  if (mine) {
-    const mineName = normalizeDisplayName(mine.displayName);
-    if (mineName === normalizedName) {
-      return mine;
+function latestByKey(rows, keyOf) {
+  const latest = new Map();
+  for (const row of rows) {
+    const key = keyOf(row);
+    if (!key) continue;
+    const previous = latest.get(key);
+    const updatedAt = row.updatedAt ?? row.createdAt ?? '';
+    const previousUpdatedAt = previous?.updatedAt ?? previous?.createdAt ?? '';
+    if (!previous || updatedAt > previousUpdatedAt || (updatedAt === previousUpdatedAt && row.id > previous.id)) {
+      latest.set(key, row);
     }
-
-    // Allow renaming the same participant token (optional).
-    if (existsSameNameOtherVoter) {
-      throw new Error('同じ名前の参加者が既にいるため参加できません。別の名前にしてください');
-    }
-    const { data: updated, errors: updateErrors } = await client.models.Participant.update({
-      id: mine.id,
-      eventId: mine.eventId,
-      voterId: mine.voterId,
-      displayName: normalizedName,
-    });
-    if (updateErrors?.length) throw new Error(firstErrorMessage(updateErrors));
-    return updated ?? mine;
   }
+  return latest;
+}
 
-  // No existing participant for this voter; enforce unique name within the event.
-  if (existsSameNameOtherVoter) {
+async function registerParticipant(eventId, displayName, voterId) {
+  const [{ data: event, errors: eventErrors }, participants] = await Promise.all([
+    client.models.Event.get({ id: eventId }),
+    listAll(client.models.Participant.listParticipantsByEvent, { eventId }),
+  ]);
+  if (eventErrors?.length) throw new Error(firstErrorMessage(eventErrors));
+  if (!event) throw new Error('イベントが見つかりません');
+
+  const existing = latestByKey(participants, (p) => p.voterId).get(voterId);
+  if (existing && normalizeDisplayName(existing.displayName) === displayName) return existing;
+  if (participants.some((p) => normalizeDisplayName(p.displayName) === displayName)) {
     throw new Error('同じ名前の参加者が既にいるため参加できません。別の名前にしてください');
   }
 
-  const { data, errors } = await client.models.Participant.create({
-    eventId: normalizedEventId,
-    voterId,
-    displayName: normalizedName,
-  });
-
+  const { data, errors } = await client.models.Participant.create({ eventId, voterId, displayName });
   if (errors?.length) throw new Error(firstErrorMessage(errors));
+  if (!data) throw new Error('参加登録を確認できませんでした');
   return data;
+}
+
+async function resumeParticipant(eventId, voterId) {
+  const participants = await listAll(client.models.Participant.listParticipantsByEvent, { eventId });
+  const participant = latestByKey(participants, (p) => p.voterId).get(voterId);
+
+  if (!normalizeDisplayName(participant?.displayName)) {
+    throw new Error('このイベントの参加者が見つかりません');
+  }
+  return participant;
+}
+
+function loadParticipantVotes({ eventId, voterId }) {
+  return listAll(client.models.Vote.listVotesByEventAndVoter, { eventId, voterId: { eq: voterId } });
 }
 
 async function loadEventAndCandidates() {
   if (!state.eventId) return;
 
-  const { data: event, errors: eventErrors } = await client.models.Event.get({ id: state.eventId });
-  if (eventErrors?.length) throw new Error(eventErrors[0].message);
+  const { eventId, participant } = state;
+  state.scoresLoaded = false;
+  $('btn-save-scores').disabled = true;
+
+  const [{ data: event, errors: eventErrors }, candidates] = await Promise.all([
+    client.models.Event.get({ id: eventId }),
+    listAll(client.models.Candidate.listCandidatesByEvent, { eventId }),
+  ]);
+  if (eventErrors?.length) throw new Error(firstErrorMessage(eventErrors));
+
   state.event = event;
-
-  const { data: candidates, errors: candErrors } = await client.models.Candidate.listCandidatesByEvent({
-    eventId: state.eventId,
-  });
-  if (candErrors?.length) throw new Error(candErrors[0].message);
-  state.candidates = candidates ?? [];
-
-  renderScoreForm();
+  state.candidates = candidates;
   showSections();
   setupRealtime();
+  if (!event || !participant) return;
+
+  const votes = latestByKey(await loadParticipantVotes(participant), (v) => v.candidateId);
+  renderScoreForm(votes);
+  state.scoresLoaded = true;
+  $('btn-save-scores').disabled = false;
 }
 
 function showSections() {
-  const score = $('score-section');
-  const results = $('results-section');
+  const { event, eventId, participant } = state;
+  $('results-section').hidden = !event;
+  $('score-section').hidden = !event || !participant;
+  $('score-form').replaceChildren();
 
-  if (state.eventId && state.identityId && state.event) {
-    score.hidden = false;
-    results.hidden = false;
-    const me = state.participantName ? `${state.participantName} (${state.identityId})` : state.identityId;
-    setText('score-meta', `イベント: ${state.event.title} / あなた: ${me}`);
-  } else {
-    score.hidden = true;
-    results.hidden = true;
+  if (event && participant) {
+    setText('score-meta', 'イベント: ' + event.title + ' / あなた: ' + participant.displayName);
   }
 
-  const joinEventId = $('join-event-id');
-  const joinName = $('join-name');
-  if (joinEventId) joinEventId.value = state.eventId || '';
-  if (joinName) joinName.value = state.participantName || joinName.value;
-
-  const participantName = $('participant-name');
-  if (participantName) participantName.value = state.participantName || participantName.value;
-
-  setScoreUiEnabled(!isParticipantLinkMode || state.joined);
+  $('join-event-id').value = eventId;
+  if (participant) $('join-name').value = participant.displayName;
 }
 
-function renderScoreForm() {
+function renderScoreForm(votes) {
   const root = $('score-form');
-  root.innerHTML = '';
-  if (!state.event) return;
 
   for (const entry of state.candidates) {
     const row = document.createElement('div');
@@ -460,6 +396,8 @@ function renderScoreForm() {
     input.inputMode = 'numeric';
     input.placeholder = '0以上の整数';
     input.dataset.candidateId = entry.id;
+    const vote = votes.get(entry.id);
+    if (vote) input.value = String(vote.score);
 
     row.appendChild(name);
     row.appendChild(input);
@@ -480,67 +418,23 @@ function readScoresFromForm() {
   return scores;
 }
 
-async function upsertVotesViaModels(scores) {
-  if (!state.eventId) throw new Error('イベントIDがありません');
-  if (!state.identityId) throw new Error('identityId がありません（ページを再読み込みしてください）');
+async function upsertVotesViaModels(participant, scores) {
+  const { eventId, voterId } = participant;
+  const existingVotes = latestByKey(await loadParticipantVotes(participant), (v) => v.candidateId);
 
-  const voterId = String(state.voterId || '').trim() || state.identityId;
+  for (const { candidateId, score } of scores) {
+    const existing = existingVotes.get(candidateId);
+    if (existing?.score === score) continue;
 
-  const { data: existingVotes, errors: existingVoteErrors } = await client.models.Vote.listVotesByEventAndVoter({
-    eventId: state.eventId,
-    voterId: { eq: voterId },
-  });
-  if (existingVoteErrors?.length) throw new Error(firstErrorMessage(existingVoteErrors));
-
-  const existingByCandidateId = new Map();
-  for (const v of existingVotes ?? []) {
-    existingByCandidateId.set(String(v.candidateId), v);
-  }
-
-  for (const s of scores) {
-    const existing = existingByCandidateId.get(String(s.candidateId));
-    if (existing) {
-      const { errors } = await client.models.Vote.update({
-        id: existing.id,
-        eventId: existing.eventId,
-        candidateId: existing.candidateId,
-        voterId: existing.voterId,
-        score: s.score,
-      });
-      if (errors?.length) throw new Error(firstErrorMessage(errors));
-    } else {
-      const { errors } = await client.models.Vote.create({
-        eventId: state.eventId,
-        candidateId: s.candidateId,
-        voterId: voterId,
-        score: s.score,
-      });
-      if (errors?.length) throw new Error(firstErrorMessage(errors));
-    }
-  }
-
-  // Recompute totalScore for each candidate from Vote table (MVP: eventual consistency / last-write-wins).
-  const [{ data: votes, errors: voteErrors }, { data: candidates, errors: candErrors }] = await Promise.all([
-    client.models.Vote.listVotesByEvent({ eventId: state.eventId }),
-    client.models.Candidate.listCandidatesByEvent({ eventId: state.eventId }),
-  ]);
-  if (voteErrors?.length) throw new Error(firstErrorMessage(voteErrors));
-  if (candErrors?.length) throw new Error(firstErrorMessage(candErrors));
-
-  const totals = new Map();
-  for (const v of votes ?? []) {
-    const k = String(v.candidateId);
-    totals.set(k, (totals.get(k) ?? 0) + Number(v.score ?? 0));
-  }
-
-  for (const c of candidates ?? []) {
-    const nextTotal = totals.get(String(c.id)) ?? 0;
-    const { errors } = await client.models.Candidate.update({
-      id: c.id,
-      eventId: c.eventId,
-      name: c.name,
-      totalScore: nextTotal,
-    });
+    const { errors } = existing
+      ? await client.models.Vote.update({ id: existing.id, score })
+      : await client.models.Vote.create({
+          id: [eventId, candidateId, voterId].join('#'),
+          eventId,
+          candidateId,
+          voterId,
+          score,
+        });
     if (errors?.length) throw new Error(firstErrorMessage(errors));
   }
 }
@@ -575,89 +469,62 @@ function renderTable(headers, rows) {
 }
 
 async function refreshResults() {
-  const root = $('results');
-  root.innerHTML = '';
+  const eventId = state.eventId;
+  if (!eventId) return;
+  const request = ++state.resultsRequest;
 
-  const [{ data: candidates, errors: candErrors }, { data: participants, errors: partErrors }, { data: votes, errors: voteErrors }] =
-    await Promise.all([
-      client.models.Candidate.listCandidatesByEvent({ eventId: state.eventId }),
-      client.models.Participant.listParticipantsByEvent({ eventId: state.eventId }),
-      client.models.Vote.listVotesByEvent({ eventId: state.eventId }),
-    ]);
+  const [candidates, participants, votes] = await Promise.all([
+    listAll(client.models.Candidate.listCandidatesByEvent, { eventId }),
+    listAll(client.models.Participant.listParticipantsByEvent, { eventId }),
+    listAll(client.models.Vote.listVotesByEvent, { eventId }),
+  ]);
+  if (request !== state.resultsRequest || eventId !== state.eventId) return;
 
-  if (candErrors?.length) throw new Error(candErrors[0].message);
-  if (partErrors?.length) throw new Error(partErrors[0].message);
-  if (voteErrors?.length) throw new Error(voteErrors[0].message);
-
-  console.log('votes:', votes);
-  console.log('participants:', participants);
-
-  const candList = (candidates ?? []).map((c) => ({ ...c, totalScore: Number(c.totalScore ?? 0) }));
-  const totalsPairs = candList.map((c) => ({ id: c.id, score: Number(c.totalScore ?? 0) }));
-  const totalRanks = competitionRankDesc(totalsPairs);
-
-  const overallRows = candList
-    .slice()
-    .sort((a, b) => {
-      const da = Number(a.totalScore ?? 0);
-      const db = Number(b.totalScore ?? 0);
-      if (db !== da) return db - da;
-      return String(a.id).localeCompare(String(b.id));
-    })
-    .map((c) => [totalRanks.get(c.id), c.name, Number(c.totalScore ?? 0)]);
-
-  const h3a = document.createElement('h3');
-  h3a.textContent = '全員合計（合計点と順位）';
-  root.appendChild(h3a);
-  root.appendChild(renderTable(['順位', '対象', '合計点'], overallRows));
-
+  const registeredByVoter = latestByKey(participants, (p) => p.voterId);
   const votesByVoter = new Map();
-  for (const v of votes ?? []) {
-    const voterId = v.voterId;
-    if (!votesByVoter.has(voterId)) votesByVoter.set(voterId, new Map());
-    votesByVoter.get(voterId).set(v.candidateId, Number(v.score ?? 0));
+  for (const vote of votes) {
+    if (!normalizeDisplayName(registeredByVoter.get(vote.voterId)?.displayName)) continue;
+    if (!votesByVoter.has(vote.voterId)) votesByVoter.set(vote.voterId, []);
+    votesByVoter.get(vote.voterId).push(vote);
   }
 
-  // Deduplicate participants by voterId to avoid rendering the same person twice
-  // if multiple Participant records exist for the same voter.
-  const byVoter = new Map();
-  for (const p of participants ?? []) {
-    const key = String(p.voterId ?? '');
-    if (!key) continue;
-    const prev = byVoter.get(key);
-    if (!prev) {
-      byVoter.set(key, p);
-      continue;
+  const participantResults = [];
+  const totals = new Map(candidates.map((candidate) => [candidate.id, 0]));
+  for (const participant of registeredByVoter.values()) {
+    if (!normalizeDisplayName(participant.displayName)) continue;
+    const votesByCandidate = latestByKey(votesByVoter.get(participant.voterId) ?? [], (v) => v.candidateId);
+    const scores = new Map();
+    for (const candidate of candidates) {
+      const score = Number(votesByCandidate.get(candidate.id)?.score ?? 0);
+      scores.set(candidate.id, score);
+      totals.set(candidate.id, totals.get(candidate.id) + score);
     }
-    const prevUpdated = prev.updatedAt ? Date.parse(prev.updatedAt) : NaN;
-    const nextUpdated = p.updatedAt ? Date.parse(p.updatedAt) : NaN;
-    if (Number.isFinite(nextUpdated) && (!Number.isFinite(prevUpdated) || nextUpdated >= prevUpdated)) {
-      byVoter.set(key, p);
-    }
+    participantResults.push({ participant, scores });
   }
 
-  const participantsSorted = [...byVoter.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
-  for (const p of participantsSorted) {
-    const scoreMap = votesByVoter.get(p.voterId) ?? new Map();
-    const pairs = candList.map((c) => ({ id: c.id, score: Number(scoreMap.get(c.id) ?? 0) }));
-    const ranks = competitionRankDesc(pairs);
+  const content = document.createDocumentFragment();
+  const heading = document.createElement('h3');
+  heading.textContent = '全員合計（合計点と順位）';
+  content.appendChild(heading);
+  content.appendChild(renderTable(['順位', '対象', '合計点'], rankingRows(candidates, totals)));
 
-    const rows = pairs
-      .slice()
-      .sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        return String(a.id).localeCompare(String(b.id));
-      })
-      .map((x) => {
-        const cand = candList.find((c) => c.id === x.id);
-        return [ranks.get(x.id), cand ? cand.name : x.id, x.score];
-      });
-
-    const h3 = document.createElement('h3');
-    h3.textContent = `${p.displayName} の順位`;
-    root.appendChild(h3);
-    root.appendChild(renderTable(['順位', '対象', '点数'], rows));
+  participantResults.sort((a, b) => a.participant.displayName.localeCompare(b.participant.displayName));
+  for (const { participant, scores } of participantResults) {
+    const heading = document.createElement('h3');
+    heading.textContent = participant.displayName + ' の順位';
+    content.appendChild(heading);
+    content.appendChild(renderTable(['順位', '対象', '点数'], rankingRows(candidates, scores)));
   }
+
+  $('results').replaceChildren(content);
+}
+
+function rankingRows(candidates, scores) {
+  const rows = candidates.map(({ id, name }) => ({ id, name, score: scores.get(id) ?? 0 }));
+  const ranks = competitionRankDesc(rows);
+  return rows
+    .sort((a, b) => b.score - a.score || String(a.id).localeCompare(String(b.id)))
+    .map(({ id, name, score }) => [ranks.get(id), name, score]);
 }
 
 function teardownRealtime() {
@@ -708,82 +575,63 @@ $('btn-create').addEventListener('click', async () => {
 
     const r = await createEvent(title, entries);
     state.eventId = r.eventId;
+    state.participant = null;
     localStorage.setItem('eventId', state.eventId);
 
     renderCreateLinks('create-result', state.eventId);
 
     await loadEventAndCandidates();
+    await refreshResults();
   } catch (e) {
     setText('create-result', `失敗: ${e.message}`);
   }
 });
 
 $('btn-join').addEventListener('click', async () => {
+  const button = $('btn-join');
+  if (button.disabled || state.savingScores) return;
+  button.disabled = true;
+  $('btn-save-scores').disabled = true;
   setText('join-result', '');
+
   try {
     const eventId = requireNonBlank('イベントID', $('join-event-id').value);
     const name = requireNonBlank('名前', $('join-name').value);
+    const active = state.participant;
+    const voterId = active?.eventId === eventId && normalizeDisplayName(active.displayName) === name
+      ? active.voterId
+      : generateVoterId();
 
-    // Explicit join = create a new participant token so one device can create multiple participants.
-    state.voterId = generateVoterId();
-    localStorage.setItem('voterId', state.voterId);
-    await joinEvent(eventId, name);
+    const participant = await registerParticipant(eventId, name, voterId);
+    rememberParticipant(participant);
 
-    state.eventId = eventId;
-    state.participantName = name;
-
-    localStorage.setItem('eventId', state.eventId);
-    localStorage.setItem('participantName', state.participantName);
-
-    renderJoinLinks('join-result', state.eventId, state.participantName);
-    state.joined = true;
     await loadEventAndCandidates();
+    await refreshResults();
   } catch (e) {
-    setText('join-result', `失敗: ${e.message}`);
+    setText('join-result', '失敗: ' + toErrorMessage(e));
+  } finally {
+    button.disabled = false;
+    $('btn-save-scores').disabled = !state.scoresLoaded;
   }
 });
 
-const joinInlineBtn = $('btn-join-inline');
-if (joinInlineBtn) {
-  joinInlineBtn.addEventListener('click', async () => {
-    setText('participant-join-result', '');
-    try {
-      const name = requireNonBlank('名前', $('participant-name')?.value);
-      if (!state.eventId) throw new Error('イベントIDがURLにありません');
-
-      // Explicit join = create a new participant token so one device can create multiple participants.
-      state.voterId = generateVoterId();
-      localStorage.setItem('voterId', state.voterId);
-      await joinEvent(state.eventId, name);
-
-      state.participantName = name;
-      state.joined = true;
-
-      localStorage.setItem('eventId', state.eventId);
-      localStorage.setItem('participantName', state.participantName);
-
-      renderParticipantLink('participant-join-result', state.eventId, state.participantName);
-      await loadEventAndCandidates();
-      await refreshResults();
-    } catch (e) {
-      setText('participant-join-result', `失敗: ${e.message}`);
-    }
-  });
-}
-
 $('btn-save-scores').addEventListener('click', async () => {
+  const participant = state.participant;
+  const button = $('btn-save-scores');
+  if (button.disabled || !participant || participant.eventId !== state.eventId || !state.scoresLoaded || state.savingScores) return;
+
+  state.savingScores = true;
+  button.disabled = true;
   setText('score-result', '');
   try {
-    if (!state.eventId) throw new Error('イベントIDがありません');
-    const scores = readScoresFromForm();
-
-    // Use model operations so votes can be associated with the active participant token (voterId).
-    await upsertVotesViaModels(scores);
-
+    await upsertVotesViaModels(participant, readScoresFromForm());
     setText('score-result', '保存しました');
     await refreshResults();
   } catch (e) {
-    setText('score-result', `失敗: ${toErrorMessage(e)}`);
+    setText('score-result', '失敗: ' + toErrorMessage(e));
+  } finally {
+    state.savingScores = false;
+    button.disabled = !state.scoresLoaded;
   }
 });
 
@@ -798,52 +646,35 @@ $('btn-refresh-results').addEventListener('click', async () => {
 (async function boot() {
   try {
     setParticipantModeUI();
-
-    if (urlEventId) {
-      state.eventId = urlEventId;
-      localStorage.setItem('eventId', state.eventId);
-    }
-
-    // Participant-specific link can carry name in hash.
-    // If present, pre-fill and attempt auto-join so the user can start scoring immediately.
-    const nameFromHash = getParticipantNameFromUrlHash();
-    const voterFromHash = getVoterIdFromUrlHash();
-    if (nameFromHash) {
-      state.participantName = nameFromHash;
-      localStorage.setItem('participantName', state.participantName);
-    }
-    if (voterFromHash) {
-      state.voterId = voterFromHash;
-      localStorage.setItem('voterId', state.voterId);
-    }
+    $('join-event-id').value = state.eventId;
 
     await ensureAmplifyConfigured();
     await ensureIdentity();
 
-    // Auto-join only when the participant name is explicitly provided via URL hash.
-    // For eventId-only links (?eventId=...), do not auto-join from localStorage.
-    if (isParticipantLinkMode && state.eventId && nameFromHash) {
+    const voterFromHash = getVoterIdFromUrlHash();
+    const nameFromHash = getParticipantNameFromUrlHash();
+    if (urlEventId && (voterFromHash || nameFromHash)) {
       try {
-        if (!state.voterId) {
-          state.voterId = generateVoterId();
-          localStorage.setItem('voterId', state.voterId);
-        }
-        await joinEvent(state.eventId, state.participantName);
-        state.joined = true;
+        const rememberedVoter = localStorage.getItem('eventId') === urlEventId
+          && localStorage.getItem('participantName') === nameFromHash
+          ? localStorage.getItem('voterId')
+          : '';
+        const voterId = voterFromHash || rememberedVoter;
+        const participant = voterId
+          ? await resumeParticipant(urlEventId, voterId)
+          : await registerParticipant(urlEventId, nameFromHash, generateVoterId());
+        rememberParticipant(participant);
       } catch (e) {
-        // joinはユーザー操作でも実行できるため、ここでは落とさない
-        console.warn('auto-join failed', e);
-        state.joined = false;
+        setText('join-result', '参加情報を復元できませんでした: ' + toErrorMessage(e));
       }
     }
 
     await loadEventAndCandidates();
-
-    if (state.eventId) {
-      await refreshResults();
-    }
+    await refreshResults();
   } catch (e) {
-    // initial config errors are shown when user interacts
-    console.warn(e);
+    setText(state.participant ? 'score-result' : 'join-result', '読み込み失敗: ' + toErrorMessage(e));
+  } finally {
+    $('btn-join').disabled = false;
+    $('btn-create').disabled = false;
   }
 })();

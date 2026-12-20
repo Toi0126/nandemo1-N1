@@ -24,7 +24,7 @@
           採点対象（1行1つ）
           <textarea id="create-entries" rows="6" placeholder="例:&#10;A組&#10;B組&#10;C組"></textarea>
         </label>
-        <button id="btn-create">作成</button>
+        <button id="btn-create" disabled>作成</button>
         <div class="muted" id="create-result"></div>
       </section>
 
@@ -38,7 +38,7 @@
           名前
           <input id="join-name" type="text" placeholder="例: たろう" />
         </label>
-        <button id="btn-join">参加</button>
+        <button id="btn-join" disabled>参加</button>
         <div class="muted" id="join-result"></div>
       </section>
 
@@ -46,17 +46,8 @@
         <h2>3) 採点</h2>
         <div class="muted" id="score-meta"></div>
 
-        <div id="participant-join-block" hidden>
-          <label>
-            名前
-            <input id="participant-name" type="text" placeholder="例: たろう" />
-          </label>
-          <button id="btn-join-inline">参加</button>
-          <div class="muted" id="participant-join-result"></div>
-        </div>
-
         <div id="score-form"></div>
-        <button id="btn-save-scores">採点を保存</button>
+        <button id="btn-save-scores" disabled>採点を保存</button>
         <div class="muted" id="score-result"></div>
       </section>
 
