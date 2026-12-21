@@ -4,13 +4,10 @@ const operation = name => args => window.api(name, args);
 export function generateClient() {
   return {
     models: {
-      Event: { get: operation('event') },
-      Candidate: { listCandidatesByEvent: operation('candidates') },
+      Event: { get: operation('event'), create: operation('createEvent') },
+      Candidate: { create: operation('createCandidate'), listCandidatesByEvent: operation('candidates') },
       Participant: { listParticipantsByEvent: operation('participants'), create: operation('join') },
-      Vote: {
-        listVotesByEvent: operation('votes'), listVotesByEventAndVoter: operation('votes'),
-        create: operation('create'), update: operation('update'),
-      },
+      Vote: { listVotesByEvent: operation('votes') },
     },
     graphql({ query, variables }) {
       if (query.includes('upsertVote')) return window.api('upsertVote', variables);

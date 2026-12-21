@@ -37,31 +37,41 @@ async function setup(context) {
       return { data: rows.slice(offset, offset + 3), nextToken: rows.length > offset + 3 ? String(offset + 3) : null };
     };
     switch (op) {
+      case 'createEvent': return { data: { ...args, id: 'e' } };
+      case 'createCandidate': {
+        const data = { ...args, id: args.name };
+        db.candidates.push(data);
+        return { data };
+      }
       case 'event': return { data: { id: 'e', title: '大会' } };
       case 'candidates': return page(db.candidates);
-      case 'participants': return page(db.participants);
+      case 'participants': return page(db.hideParticipants ? [] : db.participants);
       case 'votes':
+        if (db.stale) {
+          const stale = db.stale;
+          db.stale = null;
+          return page(stale);
+        }
         if (db.failRead) return error('read failed');
-        return page(db.votes.filter(v => !args.voterId || v.voterId === args.voterId.eq));
+        return page(db.votes);
       case 'join': {
         if (db.failJoin) return error('join failed');
-        const data = { ...args, id: 'p' + db.participants.length };
+        const data = { id: 'p' + db.participants.length, ...args };
+        if (db.participants.some(p => p.id === data.id)) return error('duplicate');
         db.participants.push(data);
         return { data };
       }
-      case 'update':
-      case 'create':
       case 'upsertVote': {
-        const old = db.votes.find(v => v.id === (args.voteId ?? args.id));
+        const id = args.voteId ?? [args.eventId, args.candidateId, args.voterId].join('#');
+        const old = db.votes.find(v => v.id === id);
         const row = { ...old, ...args };
         db.writes.push(row.candidateId);
         if (db.failWrite === row.candidateId) return error('write failed');
         if (db.noData) return { data: null };
-        row.id ??= [row.eventId, row.candidateId, row.voterId].join('#');
+        row.id = id;
         row.updatedAt = new Date().toISOString();
         if (old) Object.assign(old, row);
         else db.votes.push(row);
-        if (op !== 'upsertVote') return { data: row };
         const candidate = db.candidates.find(c => c.id === row.candidateId);
         for (const tab of context.pages()) {
           await tab.evaluate(c => window.notify?.(c), candidate);
@@ -200,4 +210,90 @@ test('read failure after successful writes is not a save failure', async ({ cont
   db.failRead = false;
   await page.click('#btn-refresh-results');
   await expect(total(page)).toContainText('25');
+});
+
+test('a stale result immediately after a write does not roll back the saved score', async ({ context, page }) => {
+  const db = await setup(context);
+  db.votes = [vote('x', 3)];
+  await page.goto(personal);
+  await expect(field(page, 'x')).toHaveValue('3');
+  db.stale = structuredClone(db.votes);
+  await field(page, 'x').fill('89');
+  await save(page).click();
+  await expect(save(page)).toBeEnabled();
+  await expect(field(page, 'x')).toHaveValue('89');
+  await expect(total(page)).toContainText('89');
+});
+
+test('a removed registration disables scoring on refresh', async ({ context, page }) => {
+  const db = await setup(context);
+  await page.goto(personal);
+  await expect(save(page)).toBeEnabled();
+  db.participants = [];
+  await page.click('#btn-refresh-results');
+  await expect(save(page)).toBeDisabled();
+  expect(db.writes).toEqual([]);
+});
+
+test('shared links hide the event id field and reject duplicate names', async ({ context, page }) => {
+  const db = await setup(context);
+  await page.goto(shared);
+  await expect(page.locator('#btn-join')).toBeEnabled();
+  expect(await page.locator('#join-event-id').isVisible()).toBe(false);
+  await page.fill('#join-name', ' Alice ');
+  await page.click('#btn-join');
+  await expect(page.locator('#join-result')).toContainText('同じ名前');
+  expect(db.participants).toHaveLength(1);
+});
+
+test('event creation shares an anonymous URL and skips empty entries', async ({ context, page }) => {
+  const db = await setup(context);
+  db.candidates = [];
+  await page.goto('http://localhost/');
+  await page.fill('#create-title', '  Test  ');
+  await page.fill('#create-entries', '  A  \n\n B');
+  await page.click('#btn-create');
+  await expect(page.locator('#create-result a')).toHaveAttribute('href', shared);
+  await expect(total(page).locator('tbody tr')).toHaveCount(2);
+  await expect(save(page)).toBeDisabled();
+});
+
+test('legacy name-only link resumes with the latest duplicate vote', async ({ context, page }) => {
+  const db = await setup(context);
+  db.votes = [{ ...vote('x', 9), updatedAt: '2025-01-02T00:00:00Z' },
+    { ...vote('x', 3), id: 'old', updatedAt: '2025-01-01T00:00:00Z' }];
+  await page.goto(personal);
+  await expect(field(page, 'x')).toHaveValue('9');
+  await page.goto('http://localhost/?event_id=e#name=Alice');
+  await expect(page).toHaveURL(personal);
+  await expect(field(page, 'x')).toHaveValue('9');
+  expect(db.participants).toHaveLength(1);
+});
+
+test('a stale participant index cannot create the same new name twice', async ({ context, page }) => {
+  const db = await setup(context);
+  await page.goto(shared);
+  await page.fill('#join-name', 'Bob');
+  await page.click('#btn-join');
+  await expect(save(page)).toBeEnabled();
+  db.hideParticipants = true;
+  const other = await context.newPage();
+  await other.goto(shared);
+  await other.fill('#join-name', 'Bob');
+  await other.click('#btn-join');
+  await expect(other.locator('#btn-join')).toBeEnabled();
+  expect(db.participants).toHaveLength(2);
+  await expect(other).toHaveURL(shared);
+});
+
+test('equivalent timestamp formats and unrelated events cannot skew the latest score', async ({ context, page }) => {
+  const db = await setup(context);
+  db.votes = [
+    { ...vote('x', 8), updatedAt: '2025-01-01T00:00:00Z' },
+    { ...vote('x', 9), id: 'new', updatedAt: '2025-01-01T00:00:00.100Z' },
+    { ...vote('x', 11), eventId: 'other', updatedAt: '2025-01-02T00:00:00Z' },
+  ];
+  await page.goto(personal);
+  await expect(field(page, 'x')).toHaveValue('9', { timeout: 2000 });
+  await expect(total(page).locator('tbody tr').first().locator('td')).toHaveText(['1', 'x', '9']);
 });

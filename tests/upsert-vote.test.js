@@ -74,3 +74,18 @@ test('a legacy ID cannot overwrite another participant’s vote', async t => {
   await assert.rejects(handler({ arguments: { ...args, voteId: 'legacy' } }));
   assert.equal(writes.length, 0);
 });
+
+test('legacy identity-only calls still require a matching registration', async t => {
+  const writes = stub(t, participant);
+  const legacy = { eventId: 'e', candidateId: 'x', score: 7 };
+  await assert.rejects(handler({ arguments: legacy }));
+  await handler({ arguments: legacy, identity: { cognitoIdentityId: 'alice' } });
+  assert.equal(writes.length, 1);
+});
+
+test('a stale new-vote form cannot reset another device’s score to zero', async t => {
+  const writes = stub(t, participant, { id: { S: 'e#x#alice' }, eventId: { S: 'e' },
+    voterId: { S: 'alice' }, candidateId: { S: 'x' }, score: { N: '92' } });
+  await assert.rejects(handler({ arguments: { ...args, score: 0 } }));
+  assert.equal(writes.length, 0);
+});

@@ -52,3 +52,20 @@ monorepo のため、以下のように `web/public` へ直接出力しておく
 ## メモ
 - デフォルトは in-memory 永続化です。
 - DynamoDBを使う場合は `config/.env_sample` を参照。
+
+## ローカル回帰テスト
+
+Node.js 24、npm、uv を使用。リポジトリ直下から実行する。
+
+```sh
+npm ci
+npm --prefix web ci
+npm --prefix web exec -- playwright install chromium
+npm test
+npm --prefix web test
+npx tsc --noEmit
+npm run web:build
+uv run --directory backend --frozen --extra dev pytest
+```
+
+`npm test` は DynamoDB クライアントを差し替えた Lambda テストと、Amplify のローカル構成生成を実行する。ブラウザテストは Chromium で `web/src/` を実行し、Amplify SDK をテスト用に差し替える。いずれも AWS へのデプロイや本番データへの書き込みは行わない。

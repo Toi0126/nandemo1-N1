@@ -67,7 +67,7 @@ h3 {
   padding: 14px;
 }
 
-label {
+label:not([hidden]) {
   display: grid;
   gap: 6px;
   margin: 10px 0;
