@@ -5,13 +5,15 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "playwright test --reporter=line"
   },
   "dependencies": {
     "aws-amplify": "^6.15.2",
     "m1": "file:.."
   },
   "devDependencies": {
+    "@playwright/test": "1.58.2",
     "vite": "^5.4.11"
   }
 }

@@ -42,7 +42,8 @@ const schema = a
         index('eventId').queryField('listVotesByEvent'),
         index('eventId').sortKeys(['voterId']).queryField('listVotesByEventAndVoter'),
       ])
-      .authorization((allow) => [allow.guest()]),
+      .disableOperations(['mutations', 'subscriptions'])
+      .authorization((allow) => [allow.guest().to(['read'])]),
 
     upsertVote: a
       .mutation()
@@ -50,6 +51,9 @@ const schema = a
         eventId: a.id().required(),
         candidateId: a.id().required(),
         score: a.integer().required(),
+        participantId: a.id(),
+        voterId: a.string(),
+        voteId: a.id(),
       })
       .returns(a.ref('Candidate'))
       .authorization((allow) => [allow.guest()])
@@ -60,9 +64,7 @@ const schema = a
       .for(a.ref('upsertVote'))
       .arguments({
         eventId: a.id().required(),
-      })
-      .authorization((allow) => [allow.guest()])
-      .handler(a.handler.custom({ entry: './onCandidateUpdated.js' })),
+      }),
   });
 
 export type Schema = ClientSchema<typeof schema>;

@@ -6,7 +6,8 @@
     "sandbox": "npx ampx sandbox",
     "generate:outputs": "npx ampx generate outputs",
     "web:dev": "npm --prefix web run dev",
-    "web:build": "npm --prefix web run build"
+    "web:build": "npm --prefix web run build",
+    "test": "node --test tests/upsert-vote.test.js && node --import tsx --test tests/backend.test.js"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.879.0"
@@ -19,6 +20,7 @@
     "amplify-backend": "^0.0.1",
     "aws-cdk-lib": "^2.176.0",
     "constructs": "^10.4.2",
+    "tsx": "4.19.4",
     "typescript": "^5.7.2"
   }
 }
